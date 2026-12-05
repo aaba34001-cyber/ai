@@ -1,5 +1,10 @@
-node_modules/
 .env
-data/
-*.log
-index.js.bak
+.env.*
+!.env.example
+*.bak
+*.db
+*.db-*
+node_modules
+backup
+data
+bot.zip

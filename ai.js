@@ -1,149 +1,88 @@
-'use strict';
+const TIMEOUT = parseInt(process.env.AI_TIMEOUT_MS || '20000', 10);
+const HEDGE = parseInt(process.env.AI_HEDGE_MS || '4000', 10);
+const MAXTOK = parseInt(process.env.AI_MAX_TOKENS || '2048', 10);
 
-try {
-  require('dotenv').config();
-} catch (_) {
-  /* dotenv yo‘q bo‘lsa, config.js o‘zi yuklaydi */
-}
-const config = require('./config');
-
-const BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
-const API_KEY = config.AI_API_KEY || process.env.AI_API_KEY;
-const TIMEOUT_MS = Number(config.AI_TIMEOUT_MS || process.env.AI_TIMEOUT_MS) || 30000;
-const MAX_TOKENS = Number(config.AI_MAX_TOKENS || process.env.AI_MAX_TOKENS) || 2048;
-
-const MODELS = [config.AI_MODEL || process.env.AI_MODEL]
-  .concat(String(process.env.AI_FALLBACK || '').split(','))
-  .map((s) => String(s || '').trim())
-  .filter(Boolean)
-  .filter((m, i, arr) => arr.indexOf(m) === i);
-
-const SYSTEM_PROMPT =
-  'Sen Telegramdagi foydali AI yordamchisan. Foydalanuvchi qaysi tilda yozsa, shu tilda ' +
-  '(asosan o‘zbekcha) aniq va qisqa javob ber. Faqat yakuniy javobni yoz, ichki tahlil yoki ' +
-  'fikrlaringni yozma. Javobni 3500 belgidan oshirma.';
-
-class AIError extends Error {
-  constructor(userMessage, cause, retryable, status) {
-    super(userMessage);
-    this.name = 'AIError';
-    this.userMessage = userMessage;
-    this.cause = cause;
-    this.retryable = retryable === true;
-    this.status = status;
-  }
+function modelList() {
+  const list = [process.env.AI_MODEL || 'gemini-flash-lite-latest', ...(process.env.AI_FALLBACK || '').split(',')]
+    .map((s) => s.trim()).filter(Boolean);
+  return [...new Set(list)];
 }
 
-function messageForStatus(status) {
-  if (status === 400) return '⚙️ AI so‘rovi qabul qilinmadi. Savolni boshqacha yozib ko‘ring.';
-  if (status === 401 || status === 403) return '🔑 AI kaliti xato yoki ruxsat yo‘q. Iltimos, admin bilan bog‘laning.';
-  if (status === 404) return '⚙️ AI modeli topilmadi. Iltimos, admin bilan bog‘laning.';
-  if (status === 413) return '📏 Savol juda uzun. Qisqaroq yozib ko‘ring.';
-  if (status === 429) return '🚦 So‘rovlar limiti tugadi. Bir ozdan keyin qayta urinib ko‘ring.';
-  if (status >= 500) return '🛠 AI xizmati hozir band. Birozdan keyin urinib ko‘ring.';
-  return '⚠️ AI so‘rovini bajarib bo‘lmadi. Keyinroq qayta urinib ko‘ring.';
+const thinkingFor = (model) => (/gemini-3/.test(model) ? { thinkingLevel: 'minimal' } : { thinkingBudget: 0 });
+
+async function request(model, system, contents, withThinking, signal) {
+  const generationConfig = { maxOutputTokens: MAXTOK, temperature: 0.8 };
+  if (withThinking && /gemini/.test(model)) generationConfig.thinkingConfig = thinkingFor(model);
+  return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.AI_API_KEY },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, generationConfig }),
+    signal,
+  });
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function callModel(model, contents) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-
+async function callModel(model, system, messages, parent) {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const onAbort = () => ctrl.abort();
+  parent.addEventListener('abort', onAbort);
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, TIMEOUT);
   try {
-    const res = await fetch(`${BASE_URL}/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-goog-api-key': API_KEY,
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents,
-        generationConfig: { maxOutputTokens: MAX_TOKENS },
-      }),
-      signal: controller.signal,
-    });
-
-    const raw = await res.text();
-    let data = null;
-    try {
-      data = JSON.parse(raw);
-    } catch (_) {
-      data = null;
+    const contents = [];
+    for (const m of messages) {
+      const last = contents[contents.length - 1];
+      if (last && last.role === m.role) last.parts[0].text += '\n' + m.content;
+      else contents.push({ role: m.role, parts: [{ text: m.content }] });
     }
+    while (contents.length && contents[0].role !== 'user') contents.shift();
 
-    if (res.ok === false) {
-      const detail = data && data.error ? `${data.error.status}: ${data.error.message}` : raw;
-      console.error(`[ai] ${model} HTTP ${res.status} — ${String(detail).slice(0, 200)}`);
-      throw new AIError(messageForStatus(res.status), null, res.status !== 413, res.status);
+    let res = await request(model, system, contents, true, ctrl.signal);
+    if (res.status === 400) res = await request(model, system, contents, false, ctrl.signal);
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status} ${body.slice(0, 160).replace(/\s+/g, ' ')}`);
     }
-
-    const cand = data && data.candidates && data.candidates[0];
-    const parts = cand && cand.content && cand.content.parts ? cand.content.parts : [];
-    const text = parts
-      .filter((p) => p.thought !== true)
-      .map((p) => p.text || '')
-      .join('')
-      .trim();
-
-    if (text === '') {
-      throw new AIError('🤔 AI bo‘sh javob qaytardi. Savolni boshqacha yozib ko‘ring.', null, true);
-    }
+    const data = await res.json();
+    const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('').trim();
+    if (!text) throw new Error('пустой ответ (' + (data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || '?') + ')');
     return text;
-  } catch (err) {
-    if (err instanceof AIError) throw err;
-    if (err && err.name === 'AbortError') {
-      console.error(`[ai] ${model} vaqt tugadi (${TIMEOUT_MS} ms)`);
-      throw new AIError('⌛ AI javob berishga ulgurmadi. Birozdan keyin qayta urinib ko‘ring.', err, true);
-    }
-    console.error(`[ai] ${model} tarmoq xatosi:`, err && err.message ? err.message : err);
-    throw new AIError('🌐 AI xizmatiga ulanib bo‘lmadi. Internetni tekshirib, qayta urinib ko‘ring.', err, true);
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(timedOut ? `таймаут ${TIMEOUT} мс` : 'отменено');
+    throw e;
   } finally {
     clearTimeout(timer);
+    parent.removeEventListener('abort', onAbort);
   }
 }
 
-async function askModel(model, contents) {
-  try {
-    return await callModel(model, contents);
-  } catch (err) {
-    if (err instanceof AIError && err.status === 503) {
-      await sleep(1500);
-      return callModel(model, contents);
-    }
-    throw err;
-  }
+// эстафета: следующая модель стартует через HEDGE мс или сразу после ошибки; побеждает первая успешная
+function ask(system, messages) {
+  const models = modelList();
+  const cancel = new AbortController();
+  return new Promise((resolve, reject) => {
+    let next = 0, failed = 0, done = false, lastErr;
+    const timers = [];
+    const launchNext = () => {
+      if (done || next >= models.length) return;
+      const model = models[next++];
+      if (next < models.length) timers.push(setTimeout(launchNext, HEDGE));
+      callModel(model, system, messages, cancel.signal)
+        .then((text) => {
+          if (done) return;
+          done = true; cancel.abort(); timers.forEach(clearTimeout);
+          console.log(`[ai] ответ от ${model}`);
+          resolve(text);
+        })
+        .catch((e) => {
+          if (done) return;
+          lastErr = e; failed++;
+          console.error(`[ai] ${model}: ${e.message}`);
+          if (failed >= models.length) { done = true; timers.forEach(clearTimeout); reject(lastErr); }
+          else launchNext();
+        });
+    };
+    launchNext();
+  });
 }
 
-async function askAI(history, userText, onText) {
-  const contents = (history || [])
-    .concat([{ role: 'user', content: userText }])
-    .map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: String(m.content) }],
-    }));
-
-  let lastError = null;
-
-  for (const model of MODELS) {
-    try {
-      const answer = await askModel(model, contents);
-      if (typeof onText === 'function') onText(answer);
-      return answer;
-    } catch (err) {
-      lastError = err;
-      if (err instanceof AIError && err.retryable === true) {
-        console.error(`[ai] ${model} ishlamadi, keyingi modelga o‘tilmoqda...`);
-        continue;
-      }
-      throw err;
-    }
-  }
-
-  throw lastError || new AIError('⚠️ AI so‘rovini bajarib bo‘lmadi. Keyinroq qayta urinib ko‘ring.');
-}
-
-module.exports = { askAI, AIError };
+module.exports = { ask };

@@ -1,689 +1,342 @@
-'use strict';
-
-const config = require('./config');
+require('dotenv').config();
 const { Telegraf, Markup } = require('telegraf');
 const db = require('./database');
-const { askAI, AIError } = require('./ai');
+const { ask } = require('./ai');
 
-const bot = new Telegraf(config.BOT_TOKEN, { handlerTimeout: 180000 });
-const startedAt = Date.now();
+const { BOT_TOKEN, ADMIN_ID } = process.env;
+if (!BOT_TOKEN) { console.error('❌ В .env нет BOT_TOKEN'); process.exit(1); }
+if (!process.env.AI_API_KEY) { console.error('❌ В .env нет AI_API_KEY'); process.exit(1); }
 
-/* ====================== Yordamchi funksiyalar ====================== */
+const HISTORY = parseInt(process.env.HISTORY_LIMIT || '10', 10);
+const bot = new Telegraf(BOT_TOKEN, { handlerTimeout: 180000 });
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const log = (...args) => console.log(new Date().toISOString(), ...args);
-const logError = (where, err) =>
-  console.error(new Date().toISOString(), `[${where}]`, err && err.message ? err.message : err);
+const isAdmin = (ctx) => !!ADMIN_ID && String(ctx.from?.id) === String(ADMIN_ID).trim();
+const isGroup = (ctx) => ['group', 'supergroup'].includes(ctx.chat?.type);
+const bg = (p) => p.catch((e) => console.error(new Date().toISOString(), 'ошибка:', e.message));
+const nameOf = (u) => u.first_name || u.username || 'Аноним';
 
-async function safe(fn, where = 'safe') {
+// ---------- стили ----------
+const PERSONAS = {
+  normal: { title: '🙂 Обычный', prompt: '' },
+  funny: { title: '😂 Шутник', prompt: 'Стиль: шутливый, с юмором и эмодзи.' },
+  rude: { title: '😈 Дерзкий', prompt: 'Стиль: дерзкий и саркастичный, можно лёгкий жаргон и подколы, но без настоящих оскорблений, травли, ненависти к группам людей и угроз.' },
+  teacher: { title: '🎓 Учитель', prompt: 'Стиль: терпеливый учитель, объясняй пошагово и с примерами.' },
+  short: { title: '⚡ Коротко', prompt: 'Стиль: максимально коротко, 1–3 предложения.' },
+};
+
+function buildSystem(persona, group) {
+  return [
+    'Ты — дружелюбный ИИ-ассистент в Telegram.',
+    'По умолчанию отвечай на русском языке. Если пользователь пишет на другом языке (например, узбекском или английском) — отвечай на его языке.',
+    'Отвечай по делу, без лишнего форматирования (без markdown-заголовков).',
+    group ? 'Ты в групповом чате: сообщения приходят в формате «Имя: текст». Не начинай ответ с имени.' : '',
+    (PERSONAS[persona] || PERSONAS.normal).prompt,
+  ].filter(Boolean).join('\n');
+}
+
+// ---------- лимиты ----------
+const hits = new Map();
+function limited(id) {
+  const t = Date.now();
+  const arr = (hits.get(id) || []).filter((x) => t - x < 60000);
+  arr.push(t);
+  hits.set(id, arr);
+  return arr.length > 8;
+}
+
+// ---------- триггеры ----------
+let trigCache = null;
+const trigSet = () => (trigCache ||= new Set(db.triggers()));
+const tokens = (text) => (text.toLowerCase().match(/[a-zа-яё0-9_]+/gi) || []).map(db.norm);
+
+function matchTrigger(text, mode) {
+  const t = tokens(text);
+  if (!t.length) return false;
+  const set = trigSet();
+  return mode === 'anywhere' ? t.some((w) => set.has(w)) : set.has(t[0]);
+}
+
+// ---------- отправка ----------
+const replyExtra = (ctx) =>
+  isGroup(ctx) && ctx.message ? { reply_parameters: { message_id: ctx.message.message_id, allow_sending_without_reply: true } } : {};
+
+async function sendLong(ctx, text, extra) {
+  for (let i = 0; i < text.length; i += 4000) {
+    await ctx.reply(text.slice(i, i + 4000), i === 0 ? extra : undefined);
+  }
+}
+
+async function answer(ctx, question, opts = {}) {
+  const chatId = ctx.chat.id;
+  const group = isGroup(ctx);
+  const typing = setInterval(() => ctx.sendChatAction('typing').catch(() => {}), 4000);
+  ctx.sendChatAction('typing').catch(() => {});
   try {
-    return await fn();
-  } catch (err) {
-    logError(where, err);
-    return null;
+    const user = db.getUser(ctx.from.id);
+    const system = opts.system || buildSystem(user.persona, group);
+    const who = group && !opts.oneShot ? `${nameOf(ctx.from)}: ` : '';
+    const hist = opts.oneShot ? [] : db.getHistory(chatId, HISTORY);
+    const reply = await ask(system, [...hist, { role: 'user', content: who + question }]);
+    if (!opts.oneShot) {
+      db.addHistory(chatId, 'user', who + question);
+      db.addHistory(chatId, 'model', reply);
+    }
+    db.incMsgs(ctx.from.id);
+    await sendLong(ctx, reply, replyExtra(ctx));
+  } catch (e) {
+    console.error(new Date().toISOString(), '[answer]', e.message);
+    await ctx.reply('⌛ ИИ сейчас перегружен или не ответил. Попробуй ещё раз через минуту.', replyExtra(ctx)).catch(() => {});
+  } finally {
+    clearInterval(typing);
   }
 }
 
-const escapeHtml = (s = '') =>
-  String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-function isAdmin(user) {
-  if (!user) return false;
-  if (config.ADMIN_IDS.has(String(user.id))) return true;
-  return !!user.username && config.ADMIN_USERNAMES.has(user.username.toLowerCase());
-}
-
-const isPrivate = (ctx) => !!ctx.chat && ctx.chat.type === 'private';
-const isGroupChat = (chat) => !!chat && (chat.type === 'group' || chat.type === 'supergroup');
-
-const chatKeyOf = (ctx) =>
-  isPrivate(ctx) ? String(ctx.from.id) : `${ctx.chat.id}:${ctx.from.id}`;
-
-function replyExtra(ctx) {
-  if (isGroupChat(ctx.chat) && ctx.message) {
-    return {
-      reply_parameters: { message_id: ctx.message.message_id, allow_sending_without_reply: true },
-    };
-  }
-  return {};
-}
-
-function formatDate(iso) {
-  return iso ? `${iso.slice(0, 16).replace('T', ' ')} UTC` : '—';
-}
-
-function formatUptime(ms) {
-  const s = Math.floor(ms / 1000);
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  return `${d} kun ${h} soat ${m} daqiqa`;
-}
-
-function splitText(text, max = 4000) {
-  const chunks = [];
-  let rest = text.trim();
-  while (rest.length > max) {
-    let cut = rest.lastIndexOf('\n', max);
-    if (cut < max * 0.5) cut = rest.lastIndexOf(' ', max);
-    if (cut < max * 0.5) cut = max;
-    chunks.push(rest.slice(0, cut).trim());
-    rest = rest.slice(cut).trim();
-  }
-  if (rest) chunks.push(rest);
-  return chunks;
-}
-
-async function sendLong(ctx, text, extra = {}) {
-  const chunks = splitText(text);
-  for (let i = 0; i < chunks.length; i++) {
-    await ctx.reply(chunks[i], i === 0 ? extra : {});
-  }
-}
-
-/* ====================== Matnlar va tugmalar ====================== */
-
-const START_TEXT = '🤖 AI BOT\n\nSalom! Men AI yordamchiman.\nSavolingizni yuboring va javob beraman.';
-
-const HELP_TEXT =
-  'ℹ️ Yordam\n\n' +
-  '👤 Private chatda:\n' +
-  '1) 🤖 AI tugmasini bosing\n' +
-  '2) Savolingizni oddiy matn qilib yozing\n' +
-  '3) Chiqish uchun ❌ Chiqish tugmasini bosing\n\n' +
-  '👥 Guruhda:\n' +
-  'AI Python nima?\n' +
-  'yoki\n' +
-  '/ai Python nima?\n\n' +
-  '📋 Buyruqlar:\n' +
-  '/start — botni ishga tushirish\n' +
-  '/help — yordam\n' +
-  '/ai — AI rejimini ochish\n' +
-  '/id — ID ni ko‘rsatish\n' +
-  '/clear — suhbat kontekstini tozalash';
-
-const mainKeyboard = Markup.keyboard([['🤖 AI', 'ℹ️ Help']]).resize();
-const aiKeyboard = Markup.keyboard([['❌ Chiqish']]).resize();
-
-const BTN_AI = '🤖 AI';
-const BTN_HELP = 'ℹ️ Help';
-const BTN_EXIT = '❌ Chiqish';
-
-// "AI savol", "AI, savol", "ai: savol"
-const TRIGGER = /^\s*ai[\s,.:;!?\-–]+([\s\S]+)$/i;
-
-/* ====================== Middleware ====================== */
-
+// ---------- мидлвар ----------
 bot.use(async (ctx, next) => {
-  try {
-    if (ctx.from && !ctx.from.is_bot) db.upsertUser(ctx.from, isPrivate(ctx));
-    if (ctx.chat && isGroupChat(ctx.chat)) db.upsertGroup(ctx.chat);
-  } catch (err) {
-    logError('middleware', err);
+  if (ctx.from && !ctx.from.is_bot) {
+    db.upsertUser(ctx.from);
+    if (db.getUser(ctx.from.id).banned && !isAdmin(ctx)) return;
   }
+  if (ctx.chat && isGroup(ctx)) db.upsertGroup(ctx.chat);
   return next();
 });
 
-/* ====================== AI so‘rovi ====================== */
+// ---------- клавиатура ----------
+const mainKb = Markup.keyboard([
+  ['🤖 Спросить ИИ', '🎭 Стиль'],
+  ['😂 Шутка', '🧹 Очистить'],
+  ['ℹ️ Помощь'],
+]).resize();
 
-const busy = new Set();
+const HELP = `🤖 Я — ИИ-бот.
 
-async function handleAsk(ctx, question) {
-  question = (question || '').trim();
-  if (!question) return;
+В личке: просто пиши вопрос.
+В группе: начни сообщение с «ai», «бот», «пидор», «сука», «суу» и т.п. (список: /triggers), либо упомяни меня @, либо ответь на моё сообщение.
 
-  if (db.getSetting('ai_enabled', '1') !== '1' && !isAdmin(ctx.from)) {
-    return ctx.reply('⏸ AI vaqtincha o‘chirilgan. Keyinroq urinib ko‘ring.', replyExtra(ctx));
+Команды:
+/ai <вопрос> — спросить ИИ
+/style — выбрать стиль ответов
+/clear — очистить память диалога
+/tr <текст> — перевод (или ответом на сообщение)
+/summary — краткий итог последних сообщений в группе
+/joke [тема] — шутка
+/choose а | б | в — случайный выбор
+/dice — кубик
+/triggers — слова-триггеры
+/mode start|anywhere — триггер только в начале / в любом месте (в группе)
+/me — моя статистика
+/id — мой ID`;
+
+bot.start((ctx) => ctx.reply(`Привет, ${nameOf(ctx.from)}! 👋\nНапиши вопрос — я отвечу. /help — список команд.`, mainKb));
+bot.help((ctx) => ctx.reply(HELP));
+bot.hears('ℹ️ Помощь', (ctx) => ctx.reply(HELP));
+bot.hears('🤖 Спросить ИИ', (ctx) => ctx.reply('Просто напиши свой вопрос 🙂'));
+
+bot.command('id', (ctx) => ctx.reply(`Твой ID: ${ctx.from.id}\nЧат: ${ctx.chat.id}`));
+
+bot.command('me', (ctx) => {
+  const u = db.getUser(ctx.from.id);
+  ctx.reply(`👤 ${nameOf(ctx.from)}\nОтветов от ИИ: ${u.msgs || 0}\nСтиль: ${(PERSONAS[u.persona] || PERSONAS.normal).title}`);
+});
+
+// стиль
+const styleKb = () => Markup.inlineKeyboard(
+  Object.entries(PERSONAS).map(([k, v]) => [Markup.button.callback(v.title, `persona:${k}`)])
+);
+const showStyle = (ctx) => ctx.reply('Выбери стиль ответов:', styleKb());
+bot.command('style', showStyle);
+bot.hears('🎭 Стиль', showStyle);
+bot.action(/^persona:(\w+)$/, async (ctx) => {
+  const p = ctx.match[1];
+  if (!PERSONAS[p]) return ctx.answerCbQuery('Нет такого стиля');
+  db.setPersona(ctx.from.id, p);
+  await ctx.answerCbQuery('Готово!');
+  await ctx.editMessageText(`✅ Стиль: ${PERSONAS[p].title}`).catch(() => {});
+});
+
+// память
+const clearMem = (ctx) => { db.clearHistory(ctx.chat.id); return ctx.reply('🧹 Память диалога очищена.'); };
+bot.command('clear', clearMem);
+bot.hears('🧹 Очистить', clearMem);
+
+// /ai
+bot.command('ai', (ctx) => {
+  const q = ctx.message.text.replace(/^\/ai(@\w+)?/i, '').trim();
+  if (!q) return ctx.reply('Напиши вопрос: /ai почему небо голубое?');
+  if (limited(ctx.from.id)) return ctx.reply('⏳ Не так быстро, подожди немного.');
+  bg(answer(ctx, q));
+});
+
+// перевод
+bot.command('tr', (ctx) => {
+  let text = ctx.message.text.replace(/^\/tr(@\w+)?/i, '').trim();
+  const rep = ctx.message.reply_to_message;
+  if (!text && rep) text = rep.text || rep.caption || '';
+  if (!text) return ctx.reply('Использование: /tr текст  или ответом на сообщение.\nМожно указать язык: /tr на узбекский привет');
+  if (limited(ctx.from.id)) return ctx.reply('⏳ Не так быстро.');
+  bg(answer(ctx, `Переведи. Запрос: ${text}\nЕсли язык перевода не указан: русский текст переведи на английский, остальные языки — на русский. В ответе дай только перевод.`, { oneShot: true }));
+});
+
+// итог
+bot.command('summary', (ctx) => {
+  if (!isGroup(ctx)) return ctx.reply('Эта команда работает в группах.');
+  const rows = db.recentLog(ctx.chat.id, 40);
+  if (rows.length < 5) return ctx.reply('Пока слишком мало сообщений для итога.');
+  if (limited(ctx.from.id)) return ctx.reply('⏳ Не так быстро.');
+  const log = rows.map((r) => `${r.name}: ${r.text}`).join('\n');
+  bg(answer(ctx, `Сделай краткий итог обсуждения (3–6 пунктов):\n\n${log}`, { oneShot: true }));
+});
+
+// шутка
+const doJoke = (ctx) => {
+  const topic = (ctx.message.text || '').replace(/^\/joke(@\w+)?/i, '').replace('😂 Шутка', '').trim();
+  if (limited(ctx.from.id)) return ctx.reply('⏳ Не так быстро.');
+  bg(answer(ctx, `Расскажи короткую смешную шутку на русском. Тема: ${topic || 'любая'}.`, { oneShot: true }));
+};
+bot.command('joke', doJoke);
+bot.hears('😂 Шутка', doJoke);
+
+// без ИИ
+bot.command('choose', (ctx) => {
+  const opts = ctx.message.text.replace(/^\/choose(@\w+)?/i, '').split('|').map((s) => s.trim()).filter(Boolean);
+  if (opts.length < 2) return ctx.reply('Использование: /choose пицца | суши | плов');
+  ctx.reply('🎯 Выбираю: ' + opts[Math.floor(Math.random() * opts.length)]);
+});
+bot.command('dice', (ctx) => ctx.replyWithDice());
+
+// триггеры и режим
+bot.command('triggers', (ctx) => ctx.reply('🔑 Слова-триггеры:\n' + db.triggers().join(', ') + '\n\n(повторы букв не важны: «суууу» = «су»)'));
+
+bot.command('addtrigger', (ctx) => {
+  if (!isAdmin(ctx)) return;
+  const w = ctx.message.text.split(/\s+/)[1];
+  if (!w) return ctx.reply('/addtrigger слово');
+  db.addTrigger(w); trigCache = null;
+  ctx.reply(`✅ Добавлено: ${db.norm(w)}`);
+});
+bot.command('deltrigger', (ctx) => {
+  if (!isAdmin(ctx)) return;
+  const w = ctx.message.text.split(/\s+/)[1];
+  if (!w) return ctx.reply('/deltrigger слово');
+  const n = db.delTrigger(w); trigCache = null;
+  ctx.reply(n ? `🗑 Удалено: ${db.norm(w)}` : 'Такого триггера нет.');
+});
+
+bot.command('mode', async (ctx) => {
+  if (!isGroup(ctx)) return ctx.reply('Только для групп.');
+  let ok = isAdmin(ctx);
+  if (!ok) {
+    const m = await ctx.getChatMember(ctx.from.id).catch(() => null);
+    ok = m && ['creator', 'administrator'].includes(m.status);
   }
+  if (!ok) return ctx.reply('Только админы группы.');
+  const a = (ctx.message.text.split(/\s+/)[1] || '').toLowerCase();
+  if (a === 'start' || a === 'anywhere') { db.setGroupMode(ctx.chat.id, a); return ctx.reply(`✅ Режим: ${a === 'start' ? 'триггер в начале сообщения' : 'триггер в любом месте'}`); }
+  if (a === 'off' || a === 'on') { db.setGroupEnabled(ctx.chat.id, a === 'on'); return ctx.reply(a === 'on' ? '✅ Бот включён в этой группе.' : '🔕 Бот выключен в этой группе.'); }
+  ctx.reply('/mode start — триггер только в начале\n/mode anywhere — в любом месте\n/mode off | on — выключить / включить');
+});
 
-  const key = chatKeyOf(ctx);
-  if (busy.has(key)) {
-    return ctx.reply('⏳ Oldingi savolingizga javob tayyorlanmoqda, biroz kuting.', replyExtra(ctx));
-  }
-  busy.add(key);
+// ---------- админка ----------
+const adminKb = Markup.inlineKeyboard([
+  [Markup.button.callback('📊 Статистика', 'admin:stats'), Markup.button.callback('🔑 Триггеры', 'admin:triggers')],
+]);
+const statsText = () => {
+  const s = db.stats();
+  return `📊 Статистика\n👥 Пользователей: ${s.users} (в бане: ${s.banned})\n💬 Групп: ${s.groups}\n🤖 Ответов ИИ: ${s.msgs}\n🔑 Триггеров: ${s.triggers}`;
+};
+bot.command('admin', (ctx) => {
+  if (!isAdmin(ctx)) return;
+  ctx.reply('🛠 Админ-панель\n\n/broadcast текст — рассылка\n/ban ID, /unban ID\n/addtrigger слово, /deltrigger слово\n/stats', adminKb);
+});
+bot.command('stats', (ctx) => { if (isAdmin(ctx)) ctx.reply(statsText()); });
+bot.action('admin:stats', (ctx) => { if (!isAdmin(ctx)) return ctx.answerCbQuery(); ctx.answerCbQuery(); return ctx.reply(statsText()); });
+bot.action('admin:triggers', (ctx) => { if (!isAdmin(ctx)) return ctx.answerCbQuery(); ctx.answerCbQuery(); return ctx.reply('🔑 ' + db.triggers().join(', ')); });
 
-  const chatId = ctx.chat.id;
-  const editEvery = isPrivate(ctx) ? 1200 : 3000;
-  let waitMsg = null;
-  let typingTimer = null;
-  let latest = '';
-  let lastEdit = 0;
-  let finished = false;
-  let inflight = Promise.resolve();
+bot.command('ban', (ctx) => {
+  if (!isAdmin(ctx)) return;
+  const id = parseInt(ctx.message.text.split(/\s+/)[1], 10);
+  if (!id) return ctx.reply('/ban ID');
+  db.setBanned(id, true); ctx.reply(`🚫 ${id} забанен.`);
+});
+bot.command('unban', (ctx) => {
+  if (!isAdmin(ctx)) return;
+  const id = parseInt(ctx.message.text.split(/\s+/)[1], 10);
+  if (!id) return ctx.reply('/unban ID');
+  db.setBanned(id, false); ctx.reply(`✅ ${id} разбанен.`);
+});
 
-  const pushPartial = () => {
-    if (finished || !waitMsg) return;
-    const now = Date.now();
-    if (now - lastEdit < editEvery) return;
-    const shown = latest.slice(0, 3900);
-    if (!shown) return;
-    lastEdit = now;
-    const msgId = waitMsg.message_id;
-    inflight = inflight
-      .then(() => ctx.telegram.editMessageText(chatId, msgId, undefined, `${shown} ▌`))
-      .catch(() => {});
-  };
-
-  try {
-    waitMsg = await ctx.reply('⏳ Javob tayyorlanmoqda...', replyExtra(ctx));
-    safe(() => ctx.sendChatAction('typing'), 'typing');
-    typingTimer = setInterval(() => safe(() => ctx.sendChatAction('typing'), 'typing'), 4000);
-
-    db.incrementMessages(ctx.from.id);
-    const history = db.getHistory(key, config.HISTORY_LIMIT);
-    const answer = await askAI(history, question, (text) => {
-      latest = text;
-      pushPartial();
-    });
-    finished = true;
-    db.addExchange(key, question, answer);
-    await inflight;
-
-    let delivered = false;
-    const chunks = splitText(answer);
-    if (chunks.length === 1) {
-      try {
-        await ctx.telegram.editMessageText(chatId, waitMsg.message_id, undefined, chunks[0]);
-        delivered = true;
-      } catch (e) {
-        logError('final-edit', e);
-      }
+bot.command('broadcast', (ctx) => {
+  if (!isAdmin(ctx)) return;
+  const text = ctx.message.text.replace(/^\/broadcast(@\w+)?/i, '').trim();
+  if (!text) return ctx.reply('/broadcast текст');
+  bg((async () => {
+    const ids = [...db.allUserIds(), ...db.allGroupIds()];
+    let ok = 0, fail = 0;
+    for (const id of ids) {
+      try { await bot.telegram.sendMessage(id, text); ok++; } catch { fail++; }
+      await new Promise((r) => setTimeout(r, 60));
     }
-    if (delivered) {
-      waitMsg = null;
-    } else {
-      await sendLong(ctx, answer, replyExtra(ctx));
-    }
-  } catch (err) {
-    finished = true;
-    logError('handleAsk', err);
-    const msg =
-      err instanceof AIError
-        ? err.userMessage
-        : '⚠️ Kutilmagan xatolik yuz berdi. Keyinroq qayta urinib ko‘ring.';
-    await safe(() => ctx.reply(msg, replyExtra(ctx)), 'handleAsk-reply');
-  } finally {
-    if (typingTimer) clearInterval(typingTimer);
-    busy.delete(key);
-    if (waitMsg) {
-      await safe(() => ctx.telegram.deleteMessage(chatId, waitMsg.message_id), 'delete-wait');
-    }
-  }
-}
-
-async function enableAiMode(ctx) {
-  db.setAiMode(ctx.from.id, true);
-  return ctx.reply('🤖 AI rejimi yoqildi.\nSavolingizni yozing.', aiKeyboard);
-}
-
-async function disableAiMode(ctx) {
-  db.setAiMode(ctx.from.id, false);
-  return ctx.reply('👋 AI rejimidan chiqdingiz.', mainKeyboard);
-}
-
-/* ====================== User commandlari ====================== */
-
-bot.start(async (ctx) => {
-  if (isPrivate(ctx)) {
-    db.setAiMode(ctx.from.id, false);
-    return ctx.reply(START_TEXT, mainKeyboard);
-  }
-  return ctx.reply(
-    '🤖 Salom! Guruhda menga savol berish uchun:\nAI savolingiz\nyoki\n/ai savolingiz',
-    replyExtra(ctx)
-  );
+    await ctx.reply(`📢 Рассылка завершена. Доставлено: ${ok}, ошибок: ${fail}`);
+  })());
 });
 
-bot.help((ctx) => ctx.reply(HELP_TEXT, isPrivate(ctx) ? mainKeyboard : replyExtra(ctx)));
-
-bot.command('id', (ctx) => {
-  const lines = [`🆔 Sizning ID: <code>${ctx.from.id}</code>`];
-  if (!isPrivate(ctx)) lines.push(`💬 Chat ID: <code>${ctx.chat.id}</code>`);
-  return ctx.reply(lines.join('\n'), { parse_mode: 'HTML', ...replyExtra(ctx) });
-});
-
-bot.command('clear', (ctx) => {
-  db.clearHistory(chatKeyOf(ctx));
-  return ctx.reply('🧹 Suhbat konteksti tozalandi.', replyExtra(ctx));
-});
-
-bot.command('ai', async (ctx) => {
-  const question = ctx.message.text.replace(/^\/ai(@\w+)?/i, '').trim();
-  if (isPrivate(ctx)) {
-    if (!question) return enableAiMode(ctx);
-    return handleAsk(ctx, question);
-  }
-  if (!question) {
-    return ctx.reply('ℹ️ Foydalanish:\n/ai savolingiz\nyoki\nAI savolingiz', replyExtra(ctx));
-  }
-  return handleAsk(ctx, question);
-});
-
-/* ====================== Reply tugmalar (private) ====================== */
-
-bot.hears(BTN_AI, (ctx, next) => (isPrivate(ctx) ? enableAiMode(ctx) : next()));
-bot.hears(BTN_HELP, (ctx, next) => (isPrivate(ctx) ? ctx.reply(HELP_TEXT, mainKeyboard) : next()));
-bot.hears(BTN_EXIT, (ctx, next) => (isPrivate(ctx) ? disableAiMode(ctx) : next()));
-
-/* ====================== Admin: umumiy ====================== */
-
-const adminState = new Map(); // adminId -> 'await_broadcast'
-const pendingBroadcast = new Map(); // adminId -> matn
-let broadcastRunning = false;
-
-const NOT_ADMIN = '❌ Siz admin emassiz.';
-
-const backButton = () => [Markup.button.callback('⬅️ Orqaga', 'adm:home')];
-
-function panelKeyboard() {
-  return Markup.inlineKeyboard([
-    [Markup.button.callback('👥 Users', 'adm:users'), Markup.button.callback('👥 Groups', 'adm:groups')],
-    [
-      Markup.button.callback('📊 Statistics', 'adm:stats'),
-      Markup.button.callback('📢 Broadcast', 'adm:broadcast'),
-    ],
-    [Markup.button.callback('➕ Add Group', 'adm:addgroup'), Markup.button.callback('⚙️ Settings', 'adm:settings')],
-  ]);
-}
-
-const PANEL_TEXT = '🛠 <b>Admin panel</b>\n\nKerakli bo‘limni tanlang:';
-
-function statsText() {
-  const s = db.getStats();
-  const aiOn = db.getSetting('ai_enabled', '1') === '1';
-  return (
-    '📊 <b>Statistika</b>\n\n' +
-    `👤 Foydalanuvchilar: <b>${s.users}</b>\n` +
-    `🆕 Bugun qo‘shilgan: <b>${s.newToday}</b>\n` +
-    `👥 Guruhlar: <b>${s.groups}</b>\n` +
-    `💬 AI so‘rovlari: <b>${s.messages}</b>\n` +
-    `🧠 Saqlangan suhbat xabarlari: <b>${s.historyRows}</b>\n` +
-    `🤖 AI holati: ${aiOn ? '✅ yoqilgan' : '⏸ o‘chirilgan'}\n` +
-    `🔧 Model: <code>${escapeHtml(config.AI_MODEL)}</code>\n` +
-    `⏱ Ish vaqti: ${formatUptime(Date.now() - startedAt)}`
-  );
-}
-
-function usersText() {
-  const total = db.getStats().users;
-  const rows = db.getRecentUsers(15);
-  if (!rows.length) return '👥 <b>Foydalanuvchilar</b>\n\nHozircha hech kim yo‘q.';
-  const lines = rows.map((u, i) => {
-    const uname = u.username ? ` @${escapeHtml(u.username)}` : '';
-    return (
-      `${i + 1}. ${escapeHtml(u.firstName || '—')}${uname}\n` +
-      `   🆔 <code>${u.id}</code> | 💬 ${u.messageCount} | 📅 ${formatDate(u.joinedAt)}`
-    );
-  });
-  return `👥 <b>Foydalanuvchilar</b> (jami: ${total}, oxirgi 15 ta)\n\n${lines.join('\n')}`;
-}
-
-function groupsText() {
-  const total = db.getStats().groups;
-  const rows = db.getRecentGroups(15);
-  if (!rows.length) return '👥 <b>Guruhlar</b>\n\nBot hali hech qaysi guruhga qo‘shilmagan.';
-  const lines = rows.map((g, i) => {
-    const uname = g.username ? ` @${escapeHtml(g.username)}` : '';
-    return (
-      `${i + 1}. ${escapeHtml(g.title || '—')}${uname}\n` +
-      `   🆔 <code>${g.id}</code> | 📅 ${formatDate(g.addedAt)}`
-    );
-  });
-  return `👥 <b>Guruhlar</b> (jami: ${total}, oxirgi 15 ta)\n\n${lines.join('\n')}`;
-}
-
-function addGroupText() {
-  const username = (bot.botInfo && bot.botInfo.username) || 'BOT_USERNAME';
-  return (
-    '➕ <b>Botni guruhga qo‘shish</b>\n\n' +
-    '1️⃣ Shu havola orqali guruhni tanlang:\n' +
-    `https://t.me/${username}?startgroup=true\n\n` +
-    '2️⃣ Bot oddiy xabarlarni ko‘rishi uchun: @BotFather → /mybots → botingiz → Bot Settings → Group Privacy → Turn off. ' +
-    'Shundan keyin botni guruhdan chiqarib, qayta qo‘shing. (Yoki botni guruhda admin qiling.)\n\n' +
-    '3️⃣ Guruhda savol berish:\n' +
-    '<code>AI Python nima?</code>\n' +
-    'yoki\n' +
-    '<code>/ai Python nima?</code>\n\n' +
-    'Bot guruhga qo‘shilishi bilan guruh avtomatik bazaga saqlanadi (👥 Groups bo‘limida ko‘rinadi).'
-  );
-}
-
-function settingsView() {
-  const aiOn = db.getSetting('ai_enabled', '1') === '1';
-  const text =
-    '⚙️ <b>Sozlamalar</b>\n\n' +
-    `🤖 AI: ${aiOn ? '✅ yoqilgan' : '⏸ o‘chirilgan'}\n` +
-    `🔧 Model: <code>${escapeHtml(config.AI_MODEL)}</code>\n` +
-    `🧠 Kontekst: oxirgi ${config.HISTORY_LIMIT} ta xabar\n` +
-    `📏 Maksimal javob: ${config.AI_MAX_TOKENS} token`;
-  const keyboard = Markup.inlineKeyboard([
-    [Markup.button.callback(aiOn ? '⏸ AI ni o‘chirish' : '▶️ AI ni yoqish', 'adm:toggle_ai')],
-    [Markup.button.callback('🧹 Barcha tarixni tozalash', 'adm:clear_hist')],
-    backButton(),
-  ]);
-  return { text, keyboard };
-}
-
-async function show(ctx, text, keyboard) {
-  const extra = { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...(keyboard || {}) };
-  try {
-    await ctx.editMessageText(text, extra);
-  } catch (err) {
-    const desc = (err && (err.description || err.message)) || '';
-    if (/message is not modified/i.test(desc)) return;
-    await safe(() => ctx.reply(text, extra), 'show-fallback');
-  }
-}
-
-/* ====================== Admin commandlari ====================== */
-
-bot.command('admin', async (ctx) => {
-  if (!isAdmin(ctx.from)) return ctx.reply(NOT_ADMIN);
-  if (!isPrivate(ctx)) return ctx.reply('🔒 Admin panelni faqat shaxsiy chatda oching.');
-  return ctx.reply(PANEL_TEXT, { parse_mode: 'HTML', ...panelKeyboard() });
-});
-
-bot.command('stats', async (ctx) => {
-  if (!isAdmin(ctx.from)) return ctx.reply(NOT_ADMIN);
-  return ctx.reply(statsText(), { parse_mode: 'HTML' });
-});
-
-bot.command('addgroup', async (ctx) => {
-  if (!isAdmin(ctx.from)) return ctx.reply(NOT_ADMIN);
-  return ctx.reply(addGroupText(), { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-});
-
-bot.command('cancel', async (ctx) => {
-  if (!isAdmin(ctx.from)) return;
-  adminState.delete(ctx.from.id);
-  pendingBroadcast.delete(ctx.from.id);
-  return ctx.reply('✅ Bekor qilindi.');
-});
-
-/* ====================== Admin: inline tugmalar ====================== */
-
-async function runBroadcast(adminId, text) {
-  const ids = db.getBroadcastTargets();
-  let ok = 0;
-  let blocked = 0;
-  let failed = 0;
-
-  for (const id of ids) {
-    let attempts = 0;
-    while (attempts < 2) {
-      attempts++;
-      try {
-        await bot.telegram.sendMessage(id, text, { link_preview_options: { is_disabled: true } });
-        ok++;
-        break;
-      } catch (err) {
-        const code = (err.response && err.response.error_code) || err.code;
-        if (code === 429 && attempts < 2) {
-          const wait = (err.response && err.response.parameters && err.response.parameters.retry_after) || 5;
-          await sleep((wait + 1) * 1000);
-          continue;
-        }
-        if (code === 403 || code === 400) blocked++;
-        else failed++;
-        break;
-      }
-    }
-    await sleep(50);
-  }
-
-  await safe(
-    () =>
-      bot.telegram.sendMessage(
-        adminId,
-        '✅ Broadcast tugadi.\n\n' +
-          `📬 Yetkazildi: ${ok}\n` +
-          `🚫 Bloklagan/yopiq: ${blocked}\n` +
-          `⚠️ Xato: ${failed}\n` +
-          `👤 Jami: ${ids.length}`
-      ),
-    'broadcast-report'
-  );
-}
-
-bot.action(/^adm:(\w+)$/, async (ctx) => {
-  if (!isAdmin(ctx.from)) {
-    return safe(() => ctx.answerCbQuery(NOT_ADMIN, { show_alert: true }), 'cb-deny');
-  }
-  await safe(() => ctx.answerCbQuery(), 'cb-answer');
-
-  const adminId = ctx.from.id;
-  const action = ctx.match[1];
-
-  switch (action) {
-    case 'home':
-    case 'cancel':
-      adminState.delete(adminId);
-      pendingBroadcast.delete(adminId);
-      return show(ctx, PANEL_TEXT, panelKeyboard());
-
-    case 'users':
-      return show(ctx, usersText(), Markup.inlineKeyboard([backButton()]));
-
-    case 'groups':
-      return show(ctx, groupsText(), Markup.inlineKeyboard([backButton()]));
-
-    case 'stats':
-      return show(ctx, statsText(), Markup.inlineKeyboard([backButton()]));
-
-    case 'addgroup':
-      return show(ctx, addGroupText(), Markup.inlineKeyboard([backButton()]));
-
-    case 'broadcast':
-      adminState.set(adminId, 'await_broadcast');
-      return show(
-        ctx,
-        '📢 <b>Broadcast</b>\n\nBarcha foydalanuvchilarga yuboriladigan xabar matnini yozib yuboring.\n' +
-          'Bekor qilish uchun pastdagi tugmani bosing.',
-        Markup.inlineKeyboard([[Markup.button.callback('❌ Bekor qilish', 'adm:cancel')]])
-      );
-
-    case 'bc_yes': {
-      const text = pendingBroadcast.get(adminId);
-      if (!text) return show(ctx, '⚠️ Yuboriladigan xabar topilmadi.', Markup.inlineKeyboard([backButton()]));
-      if (broadcastRunning) {
-        return safe(() => ctx.answerCbQuery('⏳ Boshqa broadcast hozir ishlayapti.', { show_alert: true }));
-      }
-      pendingBroadcast.delete(adminId);
-      broadcastRunning = true;
-      await show(
-        ctx,
-        '📤 Yuborish boshlandi. Tugagach hisobot keladi.',
-        Markup.inlineKeyboard([backButton()])
-      );
-      runBroadcast(adminId, text)
-        .catch((err) => logError('broadcast', err))
-        .finally(() => {
-          broadcastRunning = false;
-        });
-      return;
-    }
-
-    case 'settings': {
-      const view = settingsView();
-      return show(ctx, view.text, view.keyboard);
-    }
-
-    case 'toggle_ai': {
-      const on = db.getSetting('ai_enabled', '1') === '1';
-      db.setSetting('ai_enabled', on ? '0' : '1');
-      const view = settingsView();
-      return show(ctx, view.text, view.keyboard);
-    }
-
-    case 'clear_hist': {
-      db.clearAllHistory();
-      await safe(() => ctx.answerCbQuery('🧹 Barcha suhbat tarixi tozalandi.', { show_alert: true }));
-      const view = settingsView();
-      return show(ctx, view.text, view.keyboard);
-    }
-
-    default:
-      return undefined;
-  }
-});
-
-/* ====================== Guruhga qo‘shilish/chiqish ====================== */
-
-bot.on('my_chat_member', async (ctx) => {
-  const update = ctx.myChatMember;
-  const chat = update.chat;
-  if (!isGroupChat(chat)) return;
-
-  const status = update.new_chat_member.status;
-
-  if (status === 'member' || status === 'administrator') {
-    db.upsertGroup(chat);
-    log(`Guruhga qo‘shildi: ${chat.title} (${chat.id})`);
-
-    await safe(
-      () =>
-        bot.telegram.sendMessage(
-          chat.id,
-          '👋 Salom! Men AI yordamchiman.\nSavol berish uchun:\nAI savolingiz\nyoki\n/ai savolingiz'
-        ),
-      'group-greeting'
-    );
-
-    for (const adminId of config.ADMIN_IDS) {
-      await safe(
-        () =>
-          bot.telegram.sendMessage(
-            Number(adminId),
-            `➕ Bot yangi guruhga qo‘shildi:\n${chat.title || '—'}\nID: ${chat.id}`
-          ),
-        'notify-admin'
-      );
-    }
-  } else if (status === 'left' || status === 'kicked') {
-    db.removeGroup(chat.id);
-    log(`Guruhdan chiqarildi: ${chat.title} (${chat.id})`);
-  }
-});
-
-/* ====================== Matn xabarlari ====================== */
-
-// Admin broadcast matnini qabul qilish
-bot.on('text', async (ctx, next) => {
-  if (!isPrivate(ctx) || !isAdmin(ctx.from) || adminState.get(ctx.from.id) !== 'await_broadcast') {
-    return next();
-  }
+// ---------- обычный текст ----------
+bot.on('text', (ctx) => {
   const text = ctx.message.text;
-  if (text.startsWith('/')) return next();
+  if (text.startsWith('/')) return;
 
-  if (text.length > 3500) {
-    return ctx.reply('❌ Xabar juda uzun (maksimum 3500 belgi). Qisqaroq yuboring.');
+  // личка: всегда отвечаем
+  if (!isGroup(ctx)) {
+    if (limited(ctx.from.id)) return ctx.reply('⏳ Не так быстро, подожди немного.');
+    bg(answer(ctx, text));
+    return;
   }
 
-  adminState.delete(ctx.from.id);
-  pendingBroadcast.set(ctx.from.id, text);
-  const total = db.getBroadcastTargets().length;
+  // группа
+  db.logMsg(ctx.chat.id, nameOf(ctx.from), text);
+  const g = db.getGroup(ctx.chat.id);
+  if (!g.enabled) return;
 
-  return ctx.reply(
-    `📢 Quyidagi xabar ${total} ta foydalanuvchiga yuboriladi:\n\n${text}`,
-    Markup.inlineKeyboard([
-      [Markup.button.callback('✅ Yuborish', 'adm:bc_yes'), Markup.button.callback('❌ Bekor qilish', 'adm:cancel')],
-    ])
-  );
+  const me = ctx.botInfo.username;
+  const mentioned = new RegExp('@' + me, 'i').test(text);
+  const replyToBot = ctx.message.reply_to_message?.from?.id === ctx.botInfo.id;
+  const trig = matchTrigger(text, g.mode);
+  if (!mentioned && !replyToBot && !trig) return;
+
+  if (limited(ctx.from.id)) return;
+
+  let q = text.replace(new RegExp('@' + me, 'ig'), '').trim();
+  if (trig && g.mode !== 'anywhere') q = q.replace(/^[^\s,:;!?.]+[\s,:;!?.]*/, '').trim();
+  if (!q) q = text;
+  bg(answer(ctx, q));
 });
 
-// AI savollari
-bot.on('text', async (ctx) => {
-  const text = ctx.message.text;
-  if (text.startsWith('/')) return undefined; // noma'lum commandlarga javob bermaymiz
+bot.catch((err, ctx) => console.error(new Date().toISOString(), `[update:${ctx?.updateType}]`, err.message));
 
-  const match = text.match(TRIGGER);
+// ---------- запуск ----------
+bot.telegram.setMyCommands([
+  { command: 'start', description: 'Начать' },
+  { command: 'help', description: 'Помощь' },
+  { command: 'ai', description: 'Спросить ИИ' },
+  { command: 'style', description: 'Стиль ответов' },
+  { command: 'clear', description: 'Очистить память' },
+  { command: 'tr', description: 'Перевод' },
+  { command: 'summary', description: 'Итог чата (в группе)' },
+  { command: 'joke', description: 'Шутка' },
+  { command: 'choose', description: 'Случайный выбор' },
+  { command: 'dice', description: 'Кубик' },
+  { command: 'triggers', description: 'Слова-триггеры' },
+  { command: 'me', description: 'Моя статистика' },
+]).catch(() => {});
 
-  if (isPrivate(ctx)) {
-    if (match) return handleAsk(ctx, match[1]);
-    if (db.getAiMode(ctx.from.id)) return handleAsk(ctx, text);
-    return ctx.reply('🤖 Savol berish uchun avval "🤖 AI" tugmasini bosing.', mainKeyboard);
-  }
+bot.telegram.getMe().then((me) => console.log(new Date().toISOString(), '✅ Бот запущен: @' + me.username));
+bot.launch({ dropPendingUpdates: true });
 
-  if (isGroupChat(ctx.chat)) {
-    if (match) return handleAsk(ctx, match[1]);
-    return undefined; // guruhda oddiy xabarlarga javob bermaymiz
-  }
+const stop = (sig) => { console.log(`${sig} получен, останавливаю бота...`); bot.stop(sig); process.exit(0); };
+process.once('SIGINT', () => stop('SIGINT'));
+process.once('SIGTERM', () => stop('SIGTERM'));
 
-  return undefined;
-});
-
-/* ====================== Xatolarni ushlash ====================== */
-
-bot.catch((err, ctx) => {
-  logError(`update:${ctx && ctx.updateType}`, err);
-});
-
-process.on('unhandledRejection', (reason) => logError('unhandledRejection', reason));
-process.on('uncaughtException', (err) => logError('uncaughtException', err));
-
-/* ====================== Ishga tushirish ====================== */
-
-async function setupCommands() {
-  const userCommands = [
-    { command: 'start', description: 'Botni ishga tushirish' },
-    { command: 'help', description: 'Yordam' },
-    { command: 'ai', description: 'AI rejimini ochish' },
-    { command: 'id', description: 'ID ni ko‘rsatish' },
-    { command: 'clear', description: 'Suhbat kontekstini tozalash' },
-  ];
-  const adminCommands = [
-    ...userCommands,
-    { command: 'admin', description: 'Admin panel' },
-    { command: 'addgroup', description: 'Botni guruhga qo‘shish' },
-    { command: 'stats', description: 'Bot statistikasi' },
-  ];
-
-  await safe(() => bot.telegram.setMyCommands(userCommands), 'setMyCommands');
-  for (const id of config.ADMIN_IDS) {
-    await safe(
-      () => bot.telegram.setMyCommands(adminCommands, { scope: { type: 'chat', chat_id: Number(id) } }),
-      'setMyCommands-admin'
-    );
-  }
-}
-
-function shutdown(signal) {
-  log(`${signal} qabul qilindi, bot to‘xtatilmoqda...`);
-  try {
-    bot.stop(signal);
-  } catch (_) {
-    /* bot hali ishga tushmagan bo‘lishi mumkin */
-  }
-  try {
-    db.close();
-  } catch (_) {
-    /* ignore */
-  }
-  process.exit(0);
-}
-process.once('SIGINT', () => shutdown('SIGINT'));
-process.once('SIGTERM', () => shutdown('SIGTERM'));
-
-(async () => {
-  try {
-    const me = await bot.telegram.getMe();
-    bot.botInfo = me;
-    log(`✅ Bot ishga tushdi: @${me.username}`);
-  } catch (err) {
-    logError('getMe', err);
-    console.error('❌ Telegramga ulanib bo‘lmadi. BOT_TOKEN va internetni tekshiring.');
-    process.exit(1);
-  }
-
-  await setupCommands();
-
-  bot
-    .launch({
-      dropPendingUpdates: true,
-      allowedUpdates: ['message', 'callback_query', 'my_chat_member'],
-    })
-    .catch((err) => {
-      logError('launch', err);
-      process.exit(1);
-    });
-})();
+// uptime-server: хостингам, которым нужен открытый порт
+require('http').createServer((req, res) => res.end('ok')).on('error', () => {}).listen(process.env.PORT || 3000);
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e && e.message ? e.message : e));
+process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
